@@ -7,9 +7,7 @@
 #
 # The mod page exists (nexus_mod_id 2263, https://www.nexusmods.com/games/site/mods/2263)
 # and file_group_id (7907967) was minted by uploading the mod's first file by hand on the
-# website. dry-run still stays the only mode until the NEXUS_AUTO_UPLOAD=true repo variable
-# (plus UNEX_APIKEY) is set, letting release.yml upload every subsequent version
-# automatically.
+# website. release.yml uploads every new version; pass dry_run=true to only preview.
 name: "Nexus: Upload Release"
 
 on:
@@ -38,7 +36,7 @@ on:
         description: "If true, only report the planned upload; never upload."
         required: false
         type: choice
-        default: "true"
+        default: "false"
         options: ["true", "false"]
       changelog:
         description: "Optional changelog; defaults to the GitHub release body."
@@ -67,7 +65,7 @@ on:
       dry_run:
         required: false
         type: string
-        default: "true"
+        default: "false"
       changelog:
         required: false
         type: string

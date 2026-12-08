@@ -145,10 +145,9 @@ download-less tag.
 
 `.github/workflows/nexus-upload.yml` wraps `alandtse/nexus-workflows`'s
 `upload-nexus-official.yml` (the official `Nexus-Mods/upload-action`, Nexus
-v3 API). The mod page (`nexus_mod_id` 2263) and file group (`file_group_id` 7907967) both exist and are set as the workflow's defaults. Dry-run stays
-the default until the `NEXUS_AUTO_UPLOAD=true` repo variable (plus
-`UNEX_APIKEY`) is set, letting `release.yml` upload every subsequent
-version automatically.
+v3 API). The mod page (`nexus_mod_id` 2263) and file group (`file_group_id` 7907967) both exist and are set as the workflow's defaults. `release.yml` uploads every
+new version (secret `UNEX_APIKEY`); a manual run with `dry_run=true` only
+reports the planned upload.
 
 ## Safety
 

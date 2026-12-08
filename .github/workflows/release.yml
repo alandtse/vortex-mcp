@@ -10,10 +10,7 @@
 # commits, semantic-release cuts the next version; otherwise it no-ops and the downstream
 # jobs skip. The bump commit carries [skip ci] so it doesn't re-trigger.
 #
-# Nexus upload is gated on repo variable NEXUS_AUTO_UPLOAD=true (plus secrets UNEX_APIKEY /
-# UNEX_NEXUSMODS_SESSION_COOKIE and a real nexus_mod_id in nexus-upload.yml — the Nexus mod
-# page itself has to exist first; nothing here can create one, see nexus-upload.yml); when
-# unset it dry-runs (reports only).
+# Every release is uploaded to Nexus (secret UNEX_APIKEY; see nexus-upload.yml).
 name: Release
 
 on:
@@ -137,10 +134,7 @@ jobs:
           gh release upload "$TAG" "$ARCHIVE" --clobber
           gh release edit "$TAG" --draft=false
 
-  # Upload to Nexus, reusing semantic-release's curated notes as the changelog. Default is
-  # a dry-run (report only). Set repo variable NEXUS_AUTO_UPLOAD=true (plus the UNEX_*
-  # secrets and a real nexus_mod_id in nexus-upload.yml, once the mod page exists) to
-  # upload for real on push-driven releases.
+  # Upload to Nexus, reusing semantic-release's curated notes as the changelog.
   nexus:
     name: Nexus upload
     needs: [semantic-release, package]
@@ -148,7 +142,7 @@ jobs:
     uses: ./.github/workflows/nexus-upload.yml
     with:
       tag: ${{ needs.semantic-release.outputs.new_release_git_tag }}
-      dry_run: ${{ vars.NEXUS_AUTO_UPLOAD == 'true' && 'false' || 'true' }}
+      dry_run: "false"
       changelog: ${{ needs.semantic-release.outputs.new_release_notes }}
     secrets:
       UNEX_APIKEY: ${{ secrets.UNEX_APIKEY }}
