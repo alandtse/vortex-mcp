@@ -28,8 +28,8 @@
     "docs:tools:check": "node scripts/generate-readme-tools-table.mjs --check"
   },
   "dependencies": {
-    "@modelcontextprotocol/node": "2.0.0",
-    "@modelcontextprotocol/server": "2.0.0",
+    "@modelcontextprotocol/node": "2.1.0",
+    "@modelcontextprotocol/server": "2.3.0",
     "zod": "^4.6.6"
   },
   "devDependencies": {
@@ -41,7 +41,7 @@
     "redux": "4.2.1",
     "tsup": "8.5.1",
     "typescript": "^5.7.2",
-    "vitest": "^3.2.6"
+    "vitest": "^4.1.11"
   },
   "engines": {
     "node": ">=20"
