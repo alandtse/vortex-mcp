@@ -106,12 +106,16 @@ Generated from the live server's actual `tools/list` response — see
 | `check_nexus_mod_updates`     | read   | Check installed Nexus-sourced mods for available updates via Vortex's own built-in integration and the user's existing Vortex login — no se… |
 | `list_dialogs`                | read   | List Vortex's currently-open GENERIC modal dialogs (showDialog-based — most confirmation/question/error prompts) — distinct from list_notif… |
 | `list_external_changes`       | read   | List pending 'external changes' Vortex detected (a deployed file differs from what Vortex itself put there) that are BLOCKING an in-progres… |
+| `list_ui_dialogs`             | read   | List every modal dialog Vortex's UI is showing right now, read from the screen itself rather than from state, so it covers all of them: sho… |
 | `switch_profile`              | write  | Switch Vortex to a different profile by id (query list_profiles to find one).                                                                |
 | `clone_profile`               | write  | Clone an existing profile into a new one (copies its on-disk profile directory — load order, ini tweaks — plus its mod enabled-state), the…  |
 | `vortex_dispatch`             | write  | Dispatch a named Vortex action creator, api.ext function, event, or direct api method — tried in that order.                                 |
+| `act_on_ui_dialog`            | write  | Answer a dialog list_ui_dialogs shows, the way a user would: click its buttons and links, tick checkboxes and radios, pick select options,…  |
 | `poll_listener`               | write  | Read back what a persistent listener registered via vortex_dispatch (onStateChange/onAsync/registerProtocol/registerRepositoryLookup) has c… |
 | `backup_state`                | write  | Create a full snapshot of Vortex's settings/persistent/app/user state as a JSON file in Vortex's own backup folder (%APPDATA%/vortex/temp/s… |
 | `set_mods_enabled`            | write  | Enable or disable a set of mods for a profile (defaults to the active profile).                                                              |
+| `deploy_mods`                 | write  | Deploy the active profile's enabled mods to the game folder — the same operation as Vortex's own Deploy button — and wait until it's really… |
+| `purge_mods`                  | write  | Purge (undeploy) the active profile's mod files from the game folder — the same operation as Vortex's own Purge button — and wait until it'… |
 | `launch_game`                 | write  | Launch a game's configured primary tool (e.g. SKSE, or the vanilla exe if none is set) — the same operation as Vortex's own 'Play' button,…  |
 | `vortex_restart`              | write  | Restart Vortex via its own graceful relaunch (same path as Vortex's 'Restart now' button): closes windows and lets Vortex's normal shutdown… |
 
@@ -156,10 +160,10 @@ same-origin.
 
 **Writes fail closed on `VORTEX_MCP_TOKEN`.** With no token set, only the
 read tools — every tool marked `read` in the [Tools](#tools) table above —
-are ever registered; none of the ten write tools (`switch_profile`,
-`clone_profile`, `vortex_dispatch`, `poll_listener`, `backup_state`,
-`set_mods_enabled`, `deploy_mods`, `purge_mods`, `launch_game`,
-`vortex_restart`) exist to call. Set
+are ever registered; none of the eleven write tools (`switch_profile`,
+`clone_profile`, `vortex_dispatch`, `act_on_ui_dialog`, `poll_listener`,
+`backup_state`, `set_mods_enabled`, `deploy_mods`, `purge_mods`,
+`launch_game`, `vortex_restart`) exist to call. Set
 `VORTEX_MCP_TOKEN` to require `Authorization: Bearer <token>` on every
 request (reads included) _and_ unlock the write tools. There is no
 per-tool authorization once a token is set — any client holding it has

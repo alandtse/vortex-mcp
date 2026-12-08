@@ -6,6 +6,8 @@ import { open, readdir, readFile, stat } from "node:fs/promises";
 
 import { actions, selectors, util, fs, log, types } from "@nexusmods/vortex-api";
 
+import { newUiDialogs, snapshotUiDialogs, type UiDialog } from "./uiDialogs";
+
 type IExtensionApi = types.IExtensionApi;
 type IMod = types.IMod;
 type IProfile = types.IProfile;
@@ -464,8 +466,12 @@ const EVENT_HINTS = new Map<string, string>([
   ],
   [
     "start-download",
-    'urls: string[] (e.g. ["nxm://..."]), modInfo: object (e.g. {}), unused: null, ' +
-      '"__CALLBACK__" — resolves to the new download id. Can trigger a blocking ' +
+    'urls: string[] (e.g. ["nxm://..."]), modInfo: object (e.g. {}), fileName?: string ' +
+      '(null to let Vortex pick), "__CALLBACK__", redownload?: "never" | "ask" | ' +
+      '"replace" | "always", options?: {allowInstall?: boolean | "force"} — resolves to ' +
+      "the new download id. Vortex validates these strictly and drops a call with bad " +
+      "args, logging only to vortex.log, so the callback form is the only way to tell " +
+      "the download really started. Can trigger a blocking " +
       '"choose install type" modal for ambiguous archives if the caller doesn\'t await ' +
       "completion carefully — see list_dialogs/closeDialog.",
   ],
@@ -473,6 +479,30 @@ const EVENT_HINTS = new Map<string, string>([
     "activate-game",
     "gameId: string — fire-and-forget, no callback (omit the sentinel entirely). Vortex " +
       "validates the id itself; an unknown gameId silently no-ops rather than throwing.",
+  ],
+  [
+    "start-install-download",
+    "downloadId: string, options?: IInstallOptions | boolean (a bare boolean is legacy " +
+      "shorthand for {allowAutoEnable: boolean}), callback?: (err, modId?: string) => " +
+      'void — "__CALLBACK__" at the callback position resolves to the new mod id once ' +
+      "install finishes. Registered via a plain api.events.on listener (mod_management/" +
+      "index.ts), so — unlike start-download-update below — this one IS reachable " +
+      "through a normal emit-based dispatch. Installs (and, per options, enables) an " +
+      "already-downloaded archive; get downloadId from nexusDownloadUpdate's dlId or " +
+      "from list_downloads.",
+  ],
+  [
+    "start-download-update",
+    "DO NOT dispatch this as an event — confirmed live to wait out vortex_dispatch's " +
+      'whole timeout with zero effect (no download, no error) even with a "__CALLBACK__" arg. ' +
+      "Read from Vortex source (nexus_integration/index.tsx): it's registered via " +
+      "api.onAsync, not api.events.on, and this project's generic dispatchEvent() only " +
+      "reaches plain-listener events via api.events.emit — onAsync handlers live on a " +
+      "separate internal bus emit() never reaches, so the callback this project " +
+      "substitutes is never invoked and the call runs into the timeout. The exact " +
+      "same underlying function is exposed properly as the nexusDownloadUpdate " +
+      "extensionApi (see EXTENSION_API_HINTS) — use that instead, it's a real function " +
+      "call and returns immediately.",
   ],
   [
     "autosort-plugins",
@@ -487,23 +517,134 @@ const EVENT_HINTS = new Map<string, string>([
   ],
 ]);
 
-async function dispatchEvent(api: IExtensionApi, name: string, args: unknown[]): Promise<unknown> {
-  const callbackIndex = args.indexOf(CALLBACK_SENTINEL);
-  if (callbackIndex === -1) {
-    api.events.emit(name, ...args);
-    return { emitted: name };
+// Must stay under the MCP client's 300 s idle timeout, or callers see a dropped call
+// instead of this timeout's explanation.
+const DISPATCH_TIMEOUT_MS = 120_000;
+
+/** Returned instead of a result when an operation stops on a dialog waiting for the user. */
+export interface DialogBlocked {
+  blocked: "dialog";
+  /** The dialogs that opened while waiting, as list_ui_dialogs shows them. */
+  dialogs: UiDialog[];
+  /** Set when it's the External Changes dialog: the pending files, from Vortex's state. */
+  externalChanges?: ExternalFileChange[];
+  next: string;
+}
+
+const ANSWER_DIALOG_NEXT =
+  "Vortex is waiting for the user in a dialog; the operation stays pending until it's " +
+  "answered. Answer it with act_on_ui_dialog (or in Vortex's own UI).";
+
+type CallbackOutcome = { result: unknown } | DialogBlocked;
+
+/**
+ * Calls `emit` with a Node-style callback and waits for it, but returns early when a new
+ * modal dialog opens (it blocks the callback until someone answers it) and fails after
+ * timeoutMs. Dialogs or external changes pending before the call aren't attributed to it.
+ * External changes are also checked through state, for when there's no DOM to read.
+ */
+async function awaitCallback(
+  api: IExtensionApi,
+  emit: (callback: (err: unknown, result?: unknown) => void) => void,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<CallbackOutcome> {
+  const dialogsBefore = snapshotUiDialogs();
+  const watchChanges = listExternalChanges(api).length === 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let poll: ReturnType<typeof setInterval> | undefined;
+  try {
+    return await new Promise<CallbackOutcome>((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+      poll = setInterval(() => {
+        const dialogs = newUiDialogs(dialogsBefore);
+        const externalChanges = watchChanges ? listExternalChanges(api) : [];
+        if (dialogs.length > 0 || externalChanges.length > 0) {
+          resolve({
+            blocked: "dialog",
+            dialogs,
+            ...(externalChanges.length > 0 ? { externalChanges } : {}),
+            next: ANSWER_DIALOG_NEXT,
+          });
+        }
+      }, WAIT_POLL_MS);
+      emit((err, result) => {
+        if (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+        } else {
+          resolve({ result });
+        }
+      });
+    });
+  } finally {
+    clearTimeout(timer);
+    clearInterval(poll);
   }
-  return new Promise((resolve, reject) => {
-    const realArgs = [...args];
-    realArgs[callbackIndex] = (err: unknown, result?: unknown) => {
-      if (err) {
-        reject(err instanceof Error ? err : new Error(String(err)));
-      } else {
-        resolve(result);
-      }
+}
+
+async function withTimeout<T>(promise: PromiseLike<T>, timeoutMs: number, message: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return typeof (value as { then?: unknown } | null)?.then === "function";
+}
+
+/** Bounds an async api.ext/api method result by DISPATCH_TIMEOUT_MS. */
+function awaitWithTimeout(name: string, result: unknown): unknown {
+  if (!isThenable(result)) {
+    return result;
+  }
+  return withTimeout(
+    result,
+    DISPATCH_TIMEOUT_MS,
+    `${name} didn't settle within ${DISPATCH_TIMEOUT_MS}ms (it may still be running in ` +
+      "Vortex). Check its argument order in vortex_describe's extensionApiHints.",
+  );
+}
+
+/**
+ * Turns JSON nulls into skipped (undefined) arguments: JSON can't skip a positional
+ * argument, and listeners such as start-download reject null where they allow undefined.
+ */
+function nullsAsSkippedArgs(args: unknown[]): unknown[] {
+  return args.map((arg) => (arg === null ? undefined : arg));
+}
+
+async function dispatchEvent(api: IExtensionApi, name: string, args: unknown[]): Promise<unknown> {
+  const jsArgs = nullsAsSkippedArgs(args);
+  const callbackIndex = jsArgs.indexOf(CALLBACK_SENTINEL);
+  if (callbackIndex === -1) {
+    api.events.emit(name, ...jsArgs);
+    return {
+      emitted: name,
+      note:
+        "Fire-and-forget: Vortex doesn't acknowledge events, so this doesn't mean it " +
+        "accepted the arguments. Pass __CALLBACK__ where the event takes one to find out.",
     };
-    api.events.emit(name, ...realArgs);
-  });
+  }
+  const outcome = await awaitCallback(
+    api,
+    (callback) => {
+      jsArgs[callbackIndex] = callback;
+      api.events.emit(name, ...jsArgs);
+    },
+    DISPATCH_TIMEOUT_MS,
+    `"${name}" didn't call back within ${DISPATCH_TIMEOUT_MS}ms. Vortex may have rejected ` +
+      "the arguments (it logs that only to vortex.log), or it's waiting for the user — " +
+      "check list_ui_dialogs and list_notifications.",
+  );
+  return "result" in outcome ? outcome.result : outcome;
 }
 
 // A handful of apiMethods don't perform an action — they register a real JS function as
@@ -1020,7 +1161,7 @@ export async function dispatchAction(
 
   const extFn = ((api.ext ?? {}) as unknown as Record<string, unknown>)[name];
   if (typeof extFn === "function") {
-    return (extFn as (...fnArgs: unknown[]) => unknown)(...args);
+    return awaitWithTimeout(name, (extFn as (...fnArgs: unknown[]) => unknown)(...args));
   }
 
   if (api.events.eventNames().includes(name)) {
@@ -1042,7 +1183,7 @@ export async function dispatchAction(
 
   const apiFn = (api as unknown as Record<string, unknown>)[name];
   if (typeof apiFn === "function") {
-    return (apiFn as (...fnArgs: unknown[]) => unknown).apply(api, args);
+    return awaitWithTimeout(name, (apiFn as (...fnArgs: unknown[]) => unknown).apply(api, args));
   }
 
   throw new Error(
@@ -1602,6 +1743,12 @@ async function assertModOperationPossible(
         "then get stuck on files the game holds open. Close it and retry.",
     );
   }
+  if (listExternalChanges(api).length > 0) {
+    throw new Error(
+      `Can't ${verb}: an earlier operation is still waiting on Vortex's External Changes ` +
+        "dialog. Answer it first (list_ui_dialogs, then act_on_ui_dialog).",
+    );
+  }
   const busy = sessionBase(api).activity?.mods ?? [];
   if (busy.length > 0) {
     throw new Error(
@@ -1615,9 +1762,8 @@ async function assertModOperationPossible(
 /**
  * Emits a deploy-mods / purge-mods style event (callback last) and waits for its
  * callback, returning the elapsed ms. Either operation can stop and wait for the user
- * (e.g. the "files changed outside Vortex" dialog) with no end — the callback never fires
- * until they answer — so a timeout turns that into an error pointing at list_dialogs /
- * list_external_changes.
+ * with no end — the callback never fires until they answer — so a dialog opening is
+ * returned as DialogBlocked, and anything else that stalls it hits the timeout.
  */
 async function emitModOperation(
   api: IExtensionApi,
@@ -1625,34 +1771,17 @@ async function emitModOperation(
   event: string,
   args: unknown[],
   timeoutMs: number,
-): Promise<number> {
+): Promise<number | DialogBlocked> {
   const started = Date.now();
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(
-        new Error(
-          `The ${verb} didn't finish within ${timeoutMs}ms — Vortex is most likely waiting ` +
-            "for the user in a dialog (check list_dialogs and list_external_changes). The " +
-            `${verb} is still pending in Vortex, not canceled.`,
-        ),
-      );
-    }, timeoutMs);
-    try {
-      api.events.emit(event, ...args, (err: unknown) => {
-        clearTimeout(timer);
-        if (err) {
-          reject(err instanceof Error ? err : new Error(String(err)));
-        } else {
-          resolve();
-        }
-      });
-    } catch (err) {
-      // A synchronous throw from a listener must not leave the timeout timer running.
-      clearTimeout(timer);
-      reject(err instanceof Error ? err : new Error(String(err)));
-    }
-  });
-  return Date.now() - started;
+  const outcome = await awaitCallback(
+    api,
+    (callback) => api.events.emit(event, ...args, callback),
+    timeoutMs,
+    `The ${verb} didn't finish within ${timeoutMs}ms — Vortex is most likely waiting ` +
+      "for the user (check list_ui_dialogs and list_notifications). The " +
+      `${verb} is still pending in Vortex, not canceled.`,
+  );
+  return "result" in outcome ? Date.now() - started : outcome;
 }
 
 /**
@@ -1666,7 +1795,7 @@ export async function deployMods(
   api: IExtensionApi,
   expectedContext?: ExpectedContext,
   timeoutMs = MOD_OPERATION_TIMEOUT_MS,
-): Promise<DeployResult> {
+): Promise<DeployResult | (DialogBlocked & { profileId: string })> {
   const profileId = await assertModOperationPossible(api, "deploy", expectedContext);
 
   // The sort itself was found live to take ~20ms, far shorter than any poll interval, so
@@ -1678,6 +1807,9 @@ export async function deployMods(
   });
   try {
     const deployMs = await emitModOperation(api, "deploy", "deploy-mods", [], timeoutMs);
+    if (typeof deployMs !== "number") {
+      return { profileId, ...deployMs };
+    }
 
     const settings = state(api).settings as { plugins?: { autoSort?: boolean } };
     let lootSort: DeployResult["lootSort"];
@@ -1705,10 +1837,10 @@ export async function purgeMods(
   expectedContext?: ExpectedContext,
   timeoutMs = MOD_OPERATION_TIMEOUT_MS,
   allowFallback = false,
-): Promise<PurgeResult> {
+): Promise<PurgeResult | (DialogBlocked & { profileId: string })> {
   const profileId = await assertModOperationPossible(api, "purge", expectedContext);
   const purgeMs = await emitModOperation(api, "purge", "purge-mods", [allowFallback], timeoutMs);
-  return { profileId, purgeMs };
+  return typeof purgeMs === "number" ? { profileId, purgeMs } : { profileId, ...purgeMs };
 }
 
 interface DiscoveredTool {
@@ -2024,17 +2156,8 @@ export interface ExternalFileChange {
  * project already surfaces (list_notifications only showed a generic "Deploying"
  * activity, no hint it was actually stuck waiting on a decision). A non-empty result
  * here, combined with a stalled "Deploying" notification, means a deploy is blocked on
- * this — even though every other read tool looks like nothing is wrong.
- *
- * RESOLUTION: this project's Vortex source tree has (as of this writing) unbuilt,
- * uncommitted registerAPI calls for exactly this — setExternalChangeAction(filePaths,
- * action) and confirmExternalChanges(cancel?) in mod_management/index.ts — but they were
- * confirmed NOT present in vortex_describe's live apiMethods/extensionApis on the
- * currently-running build (dispatching confirmExternalChanges failed with "Unknown
- * action..."). Once a Vortex build that includes them is running, dispatch
- * confirmExternalChanges via vortex_dispatch to accept each entry's already-chosen
- * `action` and unblock the deploy; until then, this tool can DETECT the block but not
- * resolve it — the dialog must be answered in Vortex's own UI.
+ * this — even though every other read tool looks like nothing is wrong. The dialog itself
+ * is answered like any other, through uiDialogs.ts.
  */
 export function listExternalChanges(api: IExtensionApi): ExternalFileChange[] {
   return (
@@ -3040,7 +3163,14 @@ const EXTENSION_API_HINTS = new Map<string, string>([
     "gameId: string, nexusModId: number — returns Partial<IModInfo>. nexusModId is the " +
       "Nexus numeric mod id, not the Vortex-internal mod id — look it up first via " +
       "vortex_query path=persistent.mods.<gameId>.<modId>.attributes.modId if you only " +
-      "have the Vortex mod id.",
+      "have the Vortex mod id. gameId is Vortex's id (e.g. 'skyrimse'); a Nexus domain " +
+      "name also works. Vortex turns a Nexus error into an empty {} rather than throwing.",
+  ],
+  [
+    "nexusGetModFiles",
+    "gameId: string, nexusModId: number — same argument rules as nexusGetModInfo. " +
+      "Returns the mod's file list (IFileInfo[]: file_id, name, version, category_name, " +
+      "...), or [] on a Nexus error.",
   ],
   [
     "nexusGetCollections",
@@ -3059,6 +3189,23 @@ const EXTENSION_API_HINTS = new Map<string, string>([
       "autosort-plugins event instead if you just want 'sort like the in-app Sort Now " +
       "button' — that's what the UI itself calls, and it doesn't require assembling " +
       "pluginFilePaths yourself.",
+  ],
+  [
+    "nexusDownloadUpdate",
+    "source: 'nexus' (LITERAL — anything else silently returns undefined with zero " +
+      "side effects and no error, confirmed live: passing a gameId or domain name here " +
+      "by mistake just no-ops), gameId: string (Vortex-internal id, e.g. 'skyrimvr' — " +
+      "NOT the Nexus domain name, unlike nexusSearchCollections below), modId: string " +
+      "(Nexus numeric mod id, as a string), fileId: string (Nexus numeric file id of the " +
+      "file to update FROM — used to resolve the update chain, not necessarily the file " +
+      "you'll end up with), versionPattern: string (semver range the resolved update must " +
+      "satisfy — pass '*' to accept whatever Nexus considers the latest update), " +
+      "campaign?: string, referenceTag?: string. Read from Vortex source " +
+      "(nexus_integration/eventHandlers.ts onDownloadUpdate — same function backs both " +
+      "the api.ext entry and the 'start-download-update' event, see EVENT_HINTS). Only " +
+      "DOWNLOADS the file (dedupes against an already-downloaded/paused matching file); " +
+      "it does not install or enable the mod. Returns { error: null, dlId: string } on " +
+      "success — pass dlId to the 'start-install-download' event to actually install it.",
   ],
   [
     "nexusSearchCollections",

@@ -603,10 +603,18 @@ function fakeModOperationApi(
     session.activity = { ...session.activity, plugins: activity };
     listeners.forEach((l) => l());
   };
+  // session.mods.changes: what the External Changes dialog shows while it's open.
+  const mods: { changes: unknown[] } = { changes: [] };
+  const setExternalChanges = (changes: unknown[]) => {
+    mods.changes = changes;
+  };
   const emit = vi.fn();
   const api = {
     store: {
-      getState: () => ({ session: { base: session }, settings: { plugins: { autoSort } } }),
+      getState: () => ({
+        session: { base: session, mods },
+        settings: { plugins: { autoSort } },
+      }),
       dispatch: vi.fn(),
       subscribe: (l: () => void) => {
         listeners.add(l);
@@ -615,8 +623,18 @@ function fakeModOperationApi(
     },
     events: { emit },
   } as never;
-  return { api, emit, listeners, setPluginActivity };
+  return { api, emit, listeners, setPluginActivity, setExternalChanges, session };
 }
+
+const EXTERNAL_CHANGE = {
+  filePath: "SKSE/plugins/hdtSkinnedMeshConfigs/configs.xml",
+  source: "GT Softbody V3.38",
+  modTypeId: "",
+  type: "refchange",
+  action: "newest",
+  sourceModified: "2026-12-01",
+  destModified: "2026-12-08",
+};
 
 describe("vortexControl: deployMods", () => {
   afterEach(() => {
@@ -741,7 +759,7 @@ describe("vortexControl: deployMods", () => {
     const { api, emit } = fakeModOperationApi({}, false);
     emit.mockImplementation((_event: string, cb: (err: unknown) => void) => cb(null));
 
-    expect((await deployMods(api)).lootSort).toBe("disabled");
+    expect(await deployMods(api)).toMatchObject({ lootSort: "disabled" });
   });
 
   it("reports not-started when no sort shows up within the grace period", async () => {
@@ -752,7 +770,7 @@ describe("vortexControl: deployMods", () => {
     const pending = deployMods(api);
     await vi.advanceTimersByTimeAsync(2_500);
 
-    expect((await pending).lootSort).toBe("not-started");
+    expect(await pending).toMatchObject({ lootSort: "not-started" });
   });
 
   it("passes a deploy error through and unsubscribes", async () => {
@@ -771,12 +789,41 @@ describe("vortexControl: deployMods", () => {
 
     const pending = deployMods(api, undefined, 5_000);
     const assertion = expect(pending).rejects.toThrow(
-      /within 5000ms .*list_dialogs and list_external_changes/,
+      /within 5000ms .*list_ui_dialogs and list_notifications/,
     );
     await vi.advanceTimersByTimeAsync(5_000);
 
     await assertion;
     expect(listeners.size).toBe(0);
+  });
+
+  it("returns blocked, not a timeout, once the External Changes dialog shows up", async () => {
+    // Regression test for the live finding: a deploy stuck on this dialog used to hang
+    // the whole MCP call until the client gave up.
+    vi.useFakeTimers();
+    const { api, emit, listeners, setExternalChanges } = fakeModOperationApi();
+    emit.mockImplementation(() => setExternalChanges([EXTERNAL_CHANGE]));
+
+    const pending = deployMods(api);
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(await pending).toEqual({
+      profileId: "p1",
+      blocked: "dialog",
+      dialogs: [],
+      externalChanges: [EXTERNAL_CHANGE],
+      next: expect.stringContaining("act_on_ui_dialog"),
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(listeners.size).toBe(0);
+  });
+
+  it("refuses to deploy while an earlier operation waits on external changes", async () => {
+    const { api, emit, setExternalChanges } = fakeModOperationApi();
+    setExternalChanges([EXTERNAL_CHANGE]);
+
+    await expect(deployMods(api)).rejects.toThrow(/still waiting on Vortex's External Changes/);
+    expect(emit).not.toHaveBeenCalled();
   });
 });
 
@@ -1369,7 +1416,78 @@ describe("vortexControl: dispatchAction", () => {
     const result = await dispatchAction(api, "activate-game", ["skyrimse"]);
 
     expect(emit).toHaveBeenCalledWith("activate-game", "skyrimse");
-    expect(result).toEqual({ emitted: "activate-game" });
+    expect(result).toMatchObject({ emitted: "activate-game", note: expect.any(String) });
+  });
+
+  it("passes a null event arg as undefined, since JSON can't skip an optional one", async () => {
+    // Regression test for the live finding: start-download's schema rejects a null
+    // fileName, and Vortex then drops the call without ever calling back.
+    const emit = vi.fn((...args: unknown[]) =>
+      (args[4] as (err: null, id: string) => void)(null, "dl1"),
+    );
+    const api = fakeApi({ emit });
+    (api as unknown as { ext: Record<string, unknown> }).ext = {};
+    vi.mocked(
+      (api as unknown as { events: { eventNames: () => string[] } }).events.eventNames,
+    ).mockReturnValue(["start-download"]);
+
+    const result = await dispatchAction(api, "start-download", [
+      ["nxm://x"],
+      {},
+      null,
+      "__CALLBACK__",
+    ]);
+
+    expect(emit).toHaveBeenCalledWith(
+      "start-download",
+      ["nxm://x"],
+      {},
+      undefined,
+      expect.any(Function),
+    );
+    expect(result).toBe("dl1");
+  });
+
+  it("times out a callback event that never calls back, pointing at the dialog tools", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = fakeApi();
+      (api as unknown as { ext: Record<string, unknown> }).ext = {};
+      vi.mocked(
+        (api as unknown as { events: { eventNames: () => string[] } }).events.eventNames,
+      ).mockReturnValue(["start-download"]);
+
+      const pending = dispatchAction(api, "start-download", [["nxm://x"], {}, "__CALLBACK__"]);
+      const assertion = expect(pending).rejects.toThrow(
+        /didn't call back within 120000ms.*vortex\.log.*list_ui_dialogs/,
+      );
+      await vi.advanceTimersByTimeAsync(120_000);
+
+      await assertion;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out an api.ext function whose promise never settles", async () => {
+    // Regression test for the live finding: nexusGetModFiles hung until the MCP client's
+    // own 300 s timeout.
+    vi.useFakeTimers();
+    try {
+      const api = fakeApi();
+      (api as unknown as { ext: Record<string, unknown> }).ext = {
+        nexusGetModFiles: () => new Promise(() => undefined),
+      };
+
+      const pending = dispatchAction(api, "nexusGetModFiles", ["skyrimse", 197436]);
+      const assertion = expect(pending).rejects.toThrow(/nexusGetModFiles didn't settle/);
+      await vi.advanceTimersByTimeAsync(120_000);
+
+      await assertion;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("awaits a callback-based event when __CALLBACK__ is in the args", async () => {

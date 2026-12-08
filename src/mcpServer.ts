@@ -10,6 +10,7 @@ import { z } from "zod";
 
 import type { types } from "@nexusmods/vortex-api";
 import { log } from "@nexusmods/vortex-api";
+import { actOnUiDialog, listUiDialogs } from "./uiDialogs";
 import * as control from "./vortexControl";
 
 type IExtensionApi = types.IExtensionApi;
@@ -796,16 +797,30 @@ function registerDialogTools(server: McpServer, api: IExtensionApi): void {
         "list_notifications (which only shows a generic stalled 'Deploying' activity, no " +
         "hint it's actually stuck waiting on a decision). If a deploy/switch_profile call " +
         "seems to hang, check this. Each entry's `action` is Vortex's own already-chosen " +
-        "default (e.g. 'newest'). RESOLUTION: requires Vortex's own " +
-        "setExternalChangeAction/confirmExternalChanges extension APIs, which exist in " +
-        "source but were confirmed NOT present in this build's live reflection as of this " +
-        "writing (dispatching confirmExternalChanges failed with an unknown-action error) " +
-        "— this tool can detect the block but not resolve it until a build that includes " +
-        "them is running; until then, answer the dialog in Vortex's own UI.",
+        "default (e.g. 'newest'). Answer the dialog itself with list_ui_dialogs + " +
+        "act_on_ui_dialog.",
       inputSchema: z.object({}),
     },
     async () => ({
       content: [jsonText(control.listExternalChanges(api))],
+    }),
+  );
+
+  server.registerTool(
+    "list_ui_dialogs",
+    {
+      description:
+        "List every modal dialog Vortex's UI is showing right now, read from the screen " +
+        "itself rather than from state, so it covers all of them: showDialog prompts, the " +
+        "External Changes dialog, installers, extension dialogs. Each has its title, body " +
+        "text, and controls (buttons, links, checkboxes, radios, selects, text fields) " +
+        "with their current values; a control's `ref` is what act_on_ui_dialog takes. " +
+        "Dialogs are listed oldest first; the last one is on top. Empty when Vortex's " +
+        "window isn't rendering (e.g. still starting).",
+      inputSchema: z.object({}),
+    },
+    async () => ({
+      content: [jsonText(listUiDialogs())],
     }),
   );
 }
@@ -885,7 +900,10 @@ function registerWriteTools(server: McpServer, api: IExtensionApi): void {
         '"__CALLBACK__" as one of the args at the position Vortex\'s own handler expects a ' +
         "Node-style (err, result?) => void callback and vortex_dispatch will await real " +
         "completion instead (e.g. action='deploy-mods', args=['__CALLBACK__'] resolves once " +
-        "deployment actually finishes, not just once it started). (4) a direct method on the " +
+        "deployment actually finishes, not just once it started). A null arg is passed as " +
+        "a skipped optional one (JSON can't skip). Waits give up after 120 s, or return " +
+        "blocked: 'dialog' as soon as a dialog opens (see act_on_ui_dialog); async " +
+        "api.ext/api methods get the same 120 s limit. (4) a direct method on the " +
         "api object itself (e.g. action='sendNotification') — a small subset of these " +
         "(onStateChange, onAsync, registerProtocol, registerRepositoryLookup; see " +
         "vortex_describe's `listenerHints`) register a persistent listener instead of " +
@@ -931,6 +949,50 @@ function registerWriteTools(server: McpServer, api: IExtensionApi): void {
       });
       return { content: [jsonText(dispatched)] };
     },
+  );
+
+  server.registerTool(
+    "act_on_ui_dialog",
+    {
+      description:
+        "Answer a dialog list_ui_dialogs shows, the way a user would: click its buttons " +
+        "and links, tick checkboxes and radios, pick select options, type into text " +
+        "fields — in the given order. Works for any Vortex dialog, including ones Vortex " +
+        "keeps no reachable state for (e.g. External Changes: click its 'all' links or " +
+        "rows' choices, then Confirm). Give each step's `label` from list_ui_dialogs so a " +
+        "dialog that changed in between fails instead of getting the wrong click. Returns " +
+        "the dialogs open afterwards (a click can close this one or open another). An " +
+        "operation the dialog was blocking carries on by itself; it doesn't report back here.",
+      inputSchema: z.object({
+        dialogRef: z.number().int().min(0).describe("The dialog's ref from list_ui_dialogs"),
+        expectedTitle: z
+          .string()
+          .optional()
+          .describe("Fail unless the dialog still has this title"),
+        steps: z
+          .array(
+            z.union([
+              z.object({
+                ref: z.number().int().min(0),
+                label: z.string().optional(),
+                click: z.literal(true),
+              }),
+              z.object({
+                ref: z.number().int().min(0),
+                label: z.string().optional(),
+                value: z
+                  .union([z.string(), z.boolean()])
+                  .describe("true/false for a checkbox or radio; a string otherwise"),
+              }),
+            ]),
+          )
+          .min(1)
+          .describe("Controls to act on, by their ref from list_ui_dialogs"),
+      }),
+    },
+    async ({ dialogRef, steps, expectedTitle }) => ({
+      content: [jsonText(await actOnUiDialog(dialogRef, steps, expectedTitle))],
+    }),
   );
 
   server.registerTool(
@@ -1035,10 +1097,11 @@ function registerWriteTools(server: McpServer, api: IExtensionApi): void {
         "Fails up front instead of deploying when the game is running (also when started " +
         "outside Vortex, found via the OS process list) or a tool started from Vortex is — " +
         "Vortex would skip the deploy and report no error, or get stuck on files the game " +
-        "holds open — or another mod operation is in progress. If Vortex stops to ask the user something (e.g. files " +
-        "changed outside Vortex), this times out with a pointer to list_dialogs / " +
-        "list_external_changes; the deploy stays pending in Vortex. Returns deployMs and " +
-        "lootSort (done / not-started / disabled / timeout).",
+        "holds open — or another mod operation is in progress. If Vortex stops to ask the " +
+        "user something (e.g. files changed outside Vortex), this returns right away with " +
+        "blocked: 'dialog' and the dialog's contents; the deploy stays pending until it's " +
+        "answered with act_on_ui_dialog. Otherwise returns deployMs and lootSort (done / " +
+        "not-started / disabled / timeout).",
       inputSchema: z.object({
         timeoutSeconds: z
           .number()
@@ -1072,7 +1135,7 @@ function registerWriteTools(server: McpServer, api: IExtensionApi): void {
         "operation as Vortex's own Purge button — and wait until it's really done. Same " +
         "up-front checks as deploy_mods (fails instead of purging when the game — also " +
         "one started outside Vortex — or a tool started from Vortex is running, or another " +
-        "mod operation is in progress) and the same timeout behavior. " +
+        "mod operation is in progress) and the same blocked-dialog and timeout behavior. " +
         "Mod enabled states are untouched; deploy_mods puts the files back. Returns purgeMs.",
       inputSchema: z.object({
         allowFallback: z
